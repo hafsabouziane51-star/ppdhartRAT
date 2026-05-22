@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Clinical PPG Monitor v4.2</title>
+    <style>
+        :root { --accent: #00ff88; --bg: #0d1117; --card: #161b22; --warn: #ffbb33; --danger: #ff4d4d; --text: #f0f6fc; }
+        body { 
+            background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            margin: 0; display: flex; align-items: center; justify-content: center; min-height: 100vh;
+            touch-action: manipulation;
+        }
+        #app-container {
+            background: var(--card); width: 100%; max-width: 380px; padding: 25px; border-radius: 28px;
+            box-shadow: 0 20px 50px rgba(0,0,0,0.6); border: 1px solid #30363d; margin: 10px;
+        }
+        .header { text-align: center; margin-bottom: 20px; }
+        .status-badge { 
+            display: inline-block; padding: 6px 14px; border-radius: 20px; font-size: 11px; 
+            font-weight: 800; text-transform: uppercase; border: 1px solid #30363d; transition: all 0.3s;
+        }
+        
+        #main-metric { text-align: center; margin: 25px 0; min-height: 110px; position: relative; }
+        #bpm-val { font-size: 82px; font-weight: 800; color: var(--accent); line-height: 1; margin: 0; letter-spacing: -2px; }
+        .unit { font-size: 18px; color: #8b949e; font-weight: 400; margin-left: 4px; letter-spacing: 0; }
+
+        .metrics-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 20px; }
+        .metric-box { background: #0d1117; padding: 15px; border-radius: 18px; border: 1px solid #30363d; }
+        .label { font-size: 10px; color: #8b949e; text-transform: uppercase; letter-spacing: 1.2px; margin-bottom: 6px; }
+        .val { font-size: 20px; font-weight: 700; }
+
+        .wave-container { 
+            background: #000; border-radius: 14px; height: 120px; position: relative; 
+            overflow: hidden; border: 1px solid #21262d; margin-bottom: 20px;
+        }
+        canvas { width: 100%; height: 100%; }
+        .wave-label { position: absolute; top: 8px; left: 10px; font-size: 9px; color: #484f58; font-weight: 600; }
+
+        .quality-section { margin-top: 5px; }
+        .progress-track { height: 6px; background: #21262d; border-radius: 3px; overflow: hidden; margin-top: 10px; }
+        #quality-fill { height: 100%; width: 0%; background: var(--accent); transition: width 0.5s cubic-bezier(0.4, 0, 0.2, 1); }
+        #guidance-msg { font-size: 12px; color: var(--warn); text-align: center; margin-top: 12px; min-height: 1.4em; font-weight: 500; }
+
+        .btn-group { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 25px; }
+        button { 
+            background: #21262d; border: 1px solid #30363d; color: white; padding: 14px;
+            border-radius: 12px; cursor: pointer; font-size: 12px; font-weight: 700; transition: 0.2s;
+        }
+        button:active { transform: scale(0.96); }
+        button.export { background: var(--accent); color: #0d1117; border: none; }
+        
+        video { display: none; }
+        .pulse-anim { animation: heart-throb 0.3s ease-out; }
+        @keyframes heart-throb { 0% { transform: scale(1); } 25% { transform: scale(1.08); color: #fff; } 100% { transform: scale(1); } }
+    </style>
+</head>
+<body>
+
+<div id="app-container">
+    <div class="header">
+        <div class="status-badge" id="sys-status">Ready</div>
+    </div>
+
+    <div id="main-metric">
+        <p id="bpm-val">--<span class="unit">BPM</span></p>
+    </div>
+
+    <div class="metrics-grid">
+        <div class="metric-box">
+            <div class="label">HRV (RMSSD)</div>
+            <div id="hrv-val" class="val">-- <small style="font-size:12px; color:#666">ms</small></div>
+        </div>
+        <div class="metric-box">
+            <div class="label">Confidence</div>
+            <div id="conf-val" class="val">--%</div>
+        </div>
+    </div>
+
+    <div class="wave-container">
+        <div class="wave-label">PHOTOPLETHYSMOGRAM (AC COMPONENT)</div>
+        <canvas id="ppg-canvas"></canvas>
+    </div>
+
+    <div class="quality-section">
+        <div class="label" style="display:flex; justify-content:space-between">
+            <span>Signal Integrity</span>
+            <span id="snr-val">0.00 SNR</span>
+        </div>
+        <div class="progress-track"><div id="quality-fill"></div></div>
+        <div id="guidance-msg">Press Start to begin sensor initialization</div>
+    </div>
+
+    <div class="btn-group">
+        <button id="start-btn" onclick="init()">Start Sensor</button>
+        <button class="export" onclick="exportData()">Export CSV</button>
+    </div>
+</div>
+
+<video id="v-source" playsinline></video>
+
+<script id="worker-script" type="javascript/worker">
+    let signalBuffer = [];
+    let rrIntervals = [];
+    let lastBeatTime = 0;
+    
+    // Butterworth Bandpass (0.7Hz - 4.0Hz) @ ~30fps
+    const b = [0.00554, 0, -0.00554], a = [1, -1.77863, 0.8008];
+    let x = [0, 0], y = [0, 0];
+
+    self.onmessage = function(e) {
+        const { val, time } = e.data;
+
+        // 1. Digital Filtering
+        let filtered = b[0]*val + b[1]*x[0] + b[2]*x[1] - a[1]*y[0] - a[2]*y[1];
+        x[1]=x[0]; x[0]=val; y[1]=y[0]; y[0]=filtered;
+
+        signalBuffer.push(filtered);
+        if(signalBuffer.length > 100) signalBuffer.shift();
+        
+        // 2. Moving Average for Trend Removal
+        let ma = 0;
+        if(signalBuffer.length > 10) {
+            ma = signalBuffer.slice(-10).reduce((a,b)=>a+b)/10;
+        }
+        let cleanSignal = filtered - ma;
+
+        // 3. Peak Detection Logic
+        let isBeat = false;
+        let metrics = null;
+
+        if(signalBuffer.length > 50) {
+            const mean = signalBuffer.reduce((a,b)=>a+b)/signalBuffer.length;
+            const std = Math.sqrt(signalBuffer.reduce((a,b)=>a+Math.pow(b-mean,2),0)/signalBuffer.length);
+            const threshold = mean + (std * 1.5);
+
+            // Refined gating (40 - 200 BPM)
+            if(filtered > threshold && (time - lastBeatTime > 300)) {
+                const ibi = time - lastBeatTime;
+                if(ibi < 1500) {
+                    rrIntervals.push(ibi);
+                    if(rrIntervals.length > 15) rrIntervals.shift();
+                    lastBeatTime = time;
+                    isBeat = true;
+
+                    const avgRR = rrIntervals.reduce((a,b)=>a+b)/rrIntervals.length;
+                    const bpm = 60000 / avgRR;
+
+                    // HRV RMSSD Calculation
+                    let rmssd = 0;
+                    if(rrIntervals.length > 5) {
+                        let diffs = 0;
+                        for(let i=1; i<rrIntervals.length; i++) diffs += Math.pow(rrIntervals[i]-rrIntervals[i-1], 2);
+                        rmssd = Math.sqrt(diffs / (rrIntervals.length - 1));
+                    }
+
+                    metrics = {
+                        bpm: Math.round(bpm),
+                        hrv: Math.round(rmssd),
+                        conf: Math.min(100, Math.round(100 - (std/Math.abs(mean)*50))),
+                        snr: (std / (Math.abs(mean) + 0.001)).toFixed(2)
+                    };
+                }
+            }
+        }
+        self.postMessage({ type: isBeat ? 'BEAT' : 'WAVE', metrics, clean: cleanSignal, raw: val });
+    };
+</script>
+
+<script>
+    const video = document.getElementById('v-source');
+    const bpmDisplay = document.getElementById('bpm-val');
+    const hrvDisplay = document.getElementById('hrv-val');
+    const confDisplay = document.getElementById('conf-val');
+    const qualityFill = document.getElementById('quality-fill');
+    const guidance = document.getElementById('guidance-msg');
+    const statusBadge = document.getElementById('sys-status');
+    const canvas = document.getElementById('ppg-canvas');
+    const ctx = canvas.getContext('2d');
+
+    let track = null;
+    let waveData = new Array(100).fill(0);
+    let log = [];
+    let isCalibrated = false;
+    let flashOn = false;
+
+    // High-DPI Canvas scaling
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = canvas.offsetWidth * dpr;
+    canvas.height = canvas.offsetHeight * dpr;
+    ctx.scale(dpr, dpr);
+
+    const pCanvas = document.createElement('canvas');
+    pCanvas.width = 32; pCanvas.height = 32;
+    const pCtx = pCanvas.getContext('2d', { willReadFrequently: true });
+
+    const workerBlob = new Blob([document.getElementById('worker-script').textContent], {type: 'text/javascript'});
+    const worker = new Worker(URL.createObjectURL(workerBlob));
+
+    async function init() {
+        document.getElementById('start-btn').style.display = 'none';
+        guidance.innerText = "Requesting camera access...";
+        
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({
+                video: { facingMode: 'environment', width: { ideal: 128 }, frameRate: { ideal: 30 } },
+                audio: false
+            });
+            video.srcObject = stream;
+            track = stream.getVideoTracks()[0];
+            video.play();
+            
+            // Auto-enable flash if supported
+            setTimeout(() => toggleTorch(true), 1000);
+            
+            requestAnimationFrame(processFrame);
+        } catch (e) {
+            guidance.innerText = "Error: Camera blocked or not found.";
+            document.getElementById('start-btn').style.display = 'block';
+        }
+    }
+
+    function processFrame() {
+        if(video.readyState === video.HAVE_ENOUGH_DATA) {
+            pCtx.drawImage(video, 0, 0, 32, 32);
+            const pixels = pCtx.getImageData(0, 0, 32, 32).data;
+            
+            let r=0, g=0, b=0;
+            for(let i=0; i<pixels.length; i+=4) { 
+                r += pixels[i]; 
+                g += pixels[i+1];
+                b += pixels[i+2];
+            }
+            const avgR = r / (pixels.length/4);
+            const avgB = b / (pixels.length/4);
+
+            // Gating: PPG requires a deep red spectrum (High Red, Low Blue)
+            if(avgR < 180 || avgB > avgR * 0.5) {
+                isCalibrated = false;
+                statusBadge.innerText = "NO SIGNAL";
+                statusBadge.style.borderColor = "var(--danger)";
+                statusBadge.style.color = "var(--danger)";
+                guidance.innerText = "Place finger firmly over camera and flash";
+                qualityFill.style.width = '0%';
+            } else {
+                if(!isCalibrated) {
+                    statusBadge.innerText = "CALIBRATING...";
+                    statusBadge.style.color = "var(--warn)";
+                    guidance.innerText = "Hold steady, detecting pulse...";
+                    setTimeout(() => { isCalibrated = true; }, 3000);
+                }
+                worker.postMessage({ val: avgR, time: performance.now() });
+            }
+        }
+        requestAnimationFrame(processFrame);
+    }
+
+    worker.onmessage = (e) => {
+        const { type, metrics, clean, raw } = e.data;
+        
+        waveData.push(clean);
+        if(waveData.length > 100) waveData.shift();
+        renderWave();
+
+        if(isCalibrated) {
+            log.push({ t: Date.now(), v: raw });
+            if(log.length > 3000) log.shift();
+        }
+
+        if(type === 'BEAT' && metrics && isCalibrated) {
+            statusBadge.innerText = "SIGNAL LOCKED";
+            statusBadge.style.color = "var(--accent)";
+            statusBadge.style.borderColor = "var(--accent)";
+            guidance.innerText = "Measuring... keep still";
+            
+            bpmDisplay.innerHTML = `${metrics.bpm}<span class="unit">BPM</span>`;
+            hrvDisplay.innerHTML = `${metrics.hrv}<small style="font-size:12px; color:#666"> ms</small>`;
+            confDisplay.innerText = `${metrics.conf}%`;
+            qualityFill.style.width = `${metrics.conf}%`;
+            document.getElementById('snr-val').innerText = `${metrics.snr} SNR`;
+
+            bpmDisplay.classList.add('pulse-anim');
+            setTimeout(() => bpmDisplay.classList.remove('pulse-anim'), 200);
+        }
+    };
+
+    function renderWave() {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.beginPath();
+        ctx.strokeStyle = '#00ff88';
+        ctx.lineWidth = 3;
+        ctx.lineJoin = 'round';
+        
+        const step = (canvas.width / dpr) / waveData.length;
+        const centerY = (canvas.height / dpr) / 2;
+        
+        waveData.forEach((v, i) => {
+            const x = i * step;
+            const y = centerY - (v * 10); // Scale factor for visual
+            if(i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+    }
+
+    function exportData() {
+        if(log.length === 0) return alert("No data recorded yet");
+        const csv = "data:text/csv;charset=utf-8,Timestamp,Raw_Red_Intensity\n" + log.map(r=>`${r.t},${r.v}`).join("\n");
+        const link = document.createElement("a");
+        link.href = encodeURI(csv);
+        link.download = `ppg_session_${Date.now()}.csv`;
+        link.click();
+    }
+
+    async function toggleTorch(forceState) {
+        if(!track) return;
+        flashOn = forceState !== undefined ? forceState : !flashOn;
+        try { 
+            await track.applyConstraints({ advanced: [{ torch: flashOn }] }); 
+        } catch(e) {
+            console.log("Flash not supported on this device");
+        }
+    }
+</script>
+</body>
+</html>
